@@ -1,8 +1,18 @@
--- Станции с наибольшей долей перегрузки
+-- Топ-10 загруженных станций
 SELECT * FROM gold_tower_daily ORDER BY congestion_share DESC, measurements DESC LIMIT 10;
--- Как задержка различается в зависимости от погоды в конкретный день
+
+-- Задержка по дням в разрезе погоды
 SELECT * FROM gold_weather_daily ORDER BY day, avg_latency DESC;
--- Карантин и его причины: проверка исходных данных и ошибок валидации
+
+-- Ошибки валидации и битые записи из карантина
 SELECT source, issues, payload FROM quarantine LIMIT 10;
--- Качество данных: мониторинг с явной опорной датой исторического воспроизведения
+
+-- Мониторинг качества данных 
 SELECT * FROM quality_monitor;
+
+-- Проверка покрытия после джойнов (погода и календарь)
+SELECT COUNT(*) AS kpi_rows, COUNT(temperature_2m) AS weather_matched,
+       COUNT(day_type) AS calendar_matched FROM gold_enriched_hourly;
+
+-- Почасовые метрики по всему городу
+SELECT * FROM gold_network_hourly ORDER BY timestamp LIMIT 10;

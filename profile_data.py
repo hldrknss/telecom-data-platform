@@ -1,4 +1,3 @@
-"""Initial source profiling, no dependencies."""
 import argparse
 import csv
 import json

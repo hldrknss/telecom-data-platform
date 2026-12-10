@@ -4,6 +4,3 @@ __pycache__/
 output/
 data/
 *.sqlite
-output/
-docs/
-make_demo.py
