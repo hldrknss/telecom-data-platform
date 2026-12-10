@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+output/
+data/
+*.sqlite
+output/
+docs/
+make_demo.py
