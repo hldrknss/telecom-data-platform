@@ -133,5 +133,32 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(broken["join"]["enrichment_mismatches"], 1)
         self.assertFalse(broken["passed"])
 
+    def test_invalid_timestamp_is_quarantined(self):
+        self.write_csv(self.kpi, [
+            ("2025-01-01T01:00", "1", 100, 5, 4, 50, "Clear", 0),
+            ("not-a-date", "1", 100, 5, 4, 50, "Clear", 0),
+            ("2025-01-01T02:30", "1", 100, 5, 4, 50, "Clear", 0),
+        ])
+
+        profile = profile_csv(self.kpi)
+        self.assertEqual(profile["invalid_timestamps"], 2)
+
+        report = run(self.db, self.inputs)
+        self.assertEqual(report["sources"]["kpi"]["accepted"], 1)
+        self.assertEqual(report["sources"]["kpi"]["quarantined"], 2)
+
+        with closing(sqlite3.connect(self.db)) as db:
+            rows = db.execute(
+                "SELECT issues FROM quarantine WHERE source = 'kpi'"
+            ).fetchall()
+
+        self.assertEqual(len(rows), 2)
+
+        for (issues,) in rows:
+            self.assertIn(
+                ["type_or_range", "timestamp"],
+                json.loads(issues)
+            )
+
 if __name__=="__main__":
     unittest.main()
