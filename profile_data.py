@@ -1,38 +1,176 @@
+"""Profile the organizer KPI CSV and optionally reconcile the team's SQLite marts."""
+
 import argparse
 import csv
 import json
+import sqlite3
 from collections import Counter
+from contextlib import closing
 from pathlib import Path
-from src.quality import timestamp, num
 
-p=argparse.ArgumentParser()
-p.add_argument("file",type=Path)
-p.add_argument("--out",type=Path)
-a=p.parse_args()
-with a.file.open(encoding="utf-8-sig",newline="") as f:
-    reader=csv.DictReader(f); cols=reader.fieldnames or []; rows=list(reader)
-def blank(x): return x is None or str(x).strip().lower() in ("","nan","none","null")
-def counts(c): return dict(Counter(str(row.get(c)) for row in rows))
-times=[]
-keys=Counter()
-for r in rows:
+from src.quality import (
+    FIELDS,
+    KPI_NUMBER_RULES,
+    hourly_coverage,
+    num,
+    timestamp,
+    validate,
+)
+
+BLANK = {"", "nan", "none", "null"}
+
+
+def profile_csv(path, start=None, end=None, towers=None):
+    with path.open(encoding="utf-8-sig", newline="") as file:
+        reader = csv.DictReader(file, strict=True)
+        columns = reader.fieldnames or []
+        if not columns or len(set(columns)) != len(columns):
+            raise ValueError("Missing or repeated KPI CSV headers")
+        rows = list(reader)
+
+    keys = Counter()
+    valid_rows_by_key = {}
+    times = []
+    issues = Counter()
+    ranges = {field: [] for field in KPI_NUMBER_RULES}
+    repeat_count = conflict_count = 0
+    exact_rows = set()
+    for row in rows:
+        identity = tuple(row.get(field) for field in columns)
+        if None not in row:
+            repeat_count += identity in exact_rows
+            exact_rows.add(identity)
+        try:
+            observed = timestamp(row.get("timestamp"))
+        except (ValueError, TypeError):
+            pass
+        else:
+            times.append(observed)
+            tower = (row.get("tower_id") or "").strip()
+            if tower.lower() not in BLANK:
+                keys[tower, observed] += 1
+        for field, options in KPI_NUMBER_RULES.items():
+            try:
+                ranges[field].append(num(row.get(field), **options))
+            except (ValueError, TypeError, OverflowError):
+                pass
+        valid, row_issues = validate("kpi", row)
+        issues.update(code for code, _ in row_issues)
+        if valid is not None:
+            key = valid["tower_id"], valid["timestamp"]
+            if key in valid_rows_by_key and valid_rows_by_key[key] != valid:
+                conflict_count += 1
+            valid_rows_by_key.setdefault(key, valid)
+
+    return {
+        "rows": len(rows),
+        "columns": columns,
+        "missing_required_columns": sorted(set(FIELDS["kpi"]) - set(columns)),
+        "missing": {field: sum(str(row.get(field)).strip().lower() in BLANK for row in rows)
+                    for field in columns},
+        "duplicate_excess": sum(count - 1 for count in keys.values()),
+        "exact_duplicates": repeat_count,
+        "conflicting_valid_rows": conflict_count,
+        "distinct_towers": len({tower for tower, _ in keys}),
+        "timestamp_min": min(times, default=None),
+        "timestamp_max": max(times, default=None),
+        "invalid_timestamps": len(rows) - len(times),
+        "issue_counts": dict(issues),
+        "ranges": {field: {
+            "min_valid_nonnegative": min(values, default=None), "max_valid_nonnegative": max(values, default=None),
+            "invalid_or_missing": len(rows) - len(values),
+        } for field, values in ranges.items()},
+        "weather": dict(Counter(str(row.get("weather")) for row in rows)),
+        "congestion": dict(Counter(str(row.get("congestion")) for row in rows)),
+        "kpi_coverage": hourly_coverage(valid_rows_by_key, keys, start, end, towers),
+    }
+
+
+def reconcile_database(path):
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("BEGIN")
+        sources = {}
+        for source in FIELDS:
+            raw = db.execute("""
+                SELECT count(*) FROM bronze AS b JOIN batches AS f ON f.id = b.batch_id WHERE f.source = ?
+            """, (source,)).fetchone()[0]
+            accepted = db.execute(f"SELECT count(*) FROM silver_{source}").fetchone()[0]
+            rejected = db.execute("SELECT count(*) FROM quarantine WHERE source = ?", (source,)).fetchone()[0]
+            sources[source] = {"raw": raw, "accepted": accepted, "quarantined": rejected,
+                               "balanced": raw == accepted + rejected}
+
+        columns = ", ".join(FIELDS["kpi"])
+        changed = db.execute(f"""
+            SELECT count(*) FROM (
+                SELECT {columns} FROM silver_kpi
+                EXCEPT
+                SELECT {columns} FROM gold_enriched_hourly
+            )
+        """).fetchone()[0]
+        gold, distinct_keys, weather_count, calendar_count, both = db.execute("""
+            SELECT count(*),
+                (SELECT count(*) FROM (SELECT DISTINCT tower_id, timestamp FROM gold_enriched_hourly)),
+                count(temperature_2m), count(day_type), count(*) FILTER (
+                    WHERE temperature_2m IS NOT NULL AND day_type IS NOT NULL
+                )
+            FROM gold_enriched_hourly
+        """).fetchone()
+        silver = sources["kpi"]["accepted"]
+        weather_available, calendar_available = db.execute("""
+            SELECT count(w.timestamp), count(c.day) FROM silver_kpi AS k
+            LEFT JOIN silver_weather AS w ON w.timestamp = k.timestamp
+            LEFT JOIN silver_calendar AS c ON c.day = substr(k.timestamp, 1, 10)
+        """).fetchone()
+        enrichment_mismatches = db.execute("""
+            SELECT count(*) FROM gold_enriched_hourly AS g
+            LEFT JOIN silver_weather AS w ON w.timestamp = g.timestamp
+            LEFT JOIN silver_calendar AS c ON c.day = substr(g.timestamp, 1, 10)
+            WHERE g.temperature_2m IS NOT w.temperature_2m
+                OR g.precipitation IS NOT w.precipitation
+                OR g.wind_speed_10m IS NOT w.wind_speed_10m
+                OR g.relative_humidity_2m IS NOT w.relative_humidity_2m
+                OR g.day_type IS NOT c.day_type
+                OR g.is_workday IS NOT c.is_workday
+        """).fetchone()[0]
+        kpi_preserved = silver == gold == distinct_keys and changed == 0
+        match_counts_agree = (weather_count, calendar_count) == (weather_available, calendar_available)
+        return {
+            "sources": sources,
+            "join": {
+                "silver_kpi_rows": silver, "gold_kpi_rows": gold, "gold_distinct_keys": distinct_keys,
+                "original_rows_missing_or_changed": changed, "weather_matches": weather_count,
+                "calendar_matches": calendar_count, "both_matches": both,
+                "weather_missing": gold - weather_count, "calendar_missing": gold - calendar_count,
+                "kpi_preserved": kpi_preserved, "match_counts_agree": match_counts_agree,
+                "enrichment_mismatches": enrichment_mismatches,
+            },
+            "passed": (kpi_preserved and match_counts_agree and enrichment_mismatches == 0
+                       and all(source["balanced"] for source in sources.values())),
+        }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("file", type=Path)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--start", help="expected start hour, inclusive, Moscow time if offset is omitted")
+    parser.add_argument("--end", help="expected end hour, exclusive")
+    parser.add_argument("--towers", nargs="+", help="expected tower IDs")
+    parser.add_argument("--db", type=Path, help="optionally check the warehouse with read-only SQLite access")
+    args = parser.parse_args()
     try:
-        ts=timestamp(r["timestamp"])
-        times.append(ts)
-        if not blank(r.get("tower_id")): keys[(r["tower_id"].strip(),ts)]+=1
-    except (KeyError,ValueError,TypeError): pass
-ranges={}
-for c in ("users_connected","download_speed","upload_speed","latency","congestion"):
-    vs=[]
-    for r in rows:
-        try: vs.append(num(r.get(c)))
-        except (ValueError,TypeError): pass
-    ranges[c]={"min_valid_nonnegative":min(vs,default=None),"max_valid_nonnegative":max(vs,default=None),"invalid_or_missing":len(rows)-len(vs)}
-res={"rows":len(rows),"columns":cols,"missing":{c:sum(blank(r.get(c)) for r in rows) for c in cols},
-     "duplicate_excess":sum(n-1 for n in keys.values()),"distinct_towers":len({k[0] for k in keys}),
-     "timestamp_min":min(times,default=None),"timestamp_max":max(times,default=None),
-     "invalid_timestamps":len(rows)-len(times),"ranges":ranges,"weather":counts("weather"),"congestion":counts("congestion")}
-s=json.dumps(res,ensure_ascii=False,indent=2)
-print(s)
-if a.out:
-    a.out.parent.mkdir(parents=True,exist_ok=True); a.out.write_text(s,encoding="utf-8")
+        report = profile_csv(args.file, args.start, args.end, args.towers)
+        if args.db is not None:
+            report["warehouse"] = reconcile_database(args.db)
+    except (OSError, sqlite3.Error, ValueError) as error:
+        parser.exit(1, f"{error}\n")
+    result = json.dumps(report, ensure_ascii=False, indent=2)
+    print(result)
+    if args.out:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(result + "\n", encoding="utf-8")
+    return int(args.db is not None and not report["warehouse"]["passed"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
