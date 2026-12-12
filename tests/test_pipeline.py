@@ -182,11 +182,21 @@ class PipelineTest(unittest.TestCase):
         run(self.db, self.inputs)
         for source, argument in ((self.db, "--db"), (self.kpi, "CSV")):
             before = source.read_bytes()
-            symbolic = source.with_suffix(".sym")
-            symbolic.symlink_to(source)
             hard = source.with_suffix(".hard")
             os.link(source, hard)
-            for alias in (source, source.name, symbolic, hard):
+            aliases = [source, source.name, hard]
+
+            symbolic = source.with_suffix(".sym")
+            with self.subTest(source=source, alias=symbolic):
+                try:
+                    symbolic.symlink_to(source)
+                except OSError as error:
+                    if getattr(error, "winerror", None) == 1314:
+                        self.skipTest("Symlink creation requires Windows privileges")
+                    raise
+                aliases.append(symbolic)
+
+            for alias in aliases:
                 with self.subTest(source=source, alias=alias):
                     result = self.profile_cli(self.kpi, "--db", self.db, "--out", alias)
                     self.assertEqual(result.returncode, 1)
