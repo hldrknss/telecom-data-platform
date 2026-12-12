@@ -24,7 +24,7 @@ LEFT JOIN silver_calendar c ON substr(k.timestamp,1,10)=c.day;
 CREATE UNIQUE INDEX gold_enriched_hourly_key ON gold_enriched_hourly(tower_id,timestamp);
 DROP TABLE IF EXISTS gold_network_hourly;
 CREATE TABLE gold_network_hourly AS
-SELECT timestamp, COUNT(*) AS tower_count, SUM(users_connected) AS total_users,
+SELECT timestamp, COUNT(*) AS tower_count, exact_user_sum(users_connected) AS total_users,
        AVG(download_speed) AS avg_download, AVG(upload_speed) AS avg_upload,
        AVG(latency) AS avg_latency, SUM(congestion) AS congested_samples,
        AVG(congestion) AS congestion_share,

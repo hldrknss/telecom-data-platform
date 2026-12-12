@@ -2,14 +2,15 @@ import argparse
 import csv
 import hashlib
 import io
-import xml.etree.ElementTree as ET
 import json
 import logging
 import sqlite3
+import xml.etree.ElementTree as ET
 from contextlib import closing
-from datetime import datetime, timezone, date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from .quality import FIELDS, timestamp, validate
+
+from .quality import FIELDS, SQLITE_INT_MAX, timestamp, validate
 
 BASE = Path(__file__).resolve().parents[1]
 LOG = logging.getLogger("telecom")
@@ -80,7 +81,7 @@ def ingest(conn, source, path):
     if not rows:
         raise ValueError(f"Empty source: {path}")
     batch = conn.execute("INSERT INTO batches(source,sha256,filename,row_count,loaded_at,raw_file) VALUES (?,?,?,?,?,?)",
-                         (source,checksum,path.name,len(rows),datetime.now(timezone.utc).isoformat(),raw)).lastrowid
+                         (source,checksum,path.name,len(rows),datetime.now(UTC).isoformat(),raw)).lastrowid
     conn.executemany("INSERT INTO bronze(batch_id,row_number,payload) VALUES(?,?,?)",
                      ((batch,n,json.dumps(r,ensure_ascii=False)) for n,r in enumerate(rows,1)))
     LOG.info("Ingested %s: %d rows", source,len(rows))
@@ -92,7 +93,7 @@ def rebuild(conn, as_of, max_age_hours):
     late = {"kpi":0,"weather":0}
     watermarks = {}
     batch_peaks = {}
-    for kind in TABLES:
+    for kind, table in TABLES.items():
         query = """SELECT b.id,b.payload,f.id AS batch_id FROM bronze b JOIN batches f ON b.batch_id=f.id
                    WHERE f.source=? ORDER BY f.id,b.row_number"""
         for raw_id, payload, batch in conn.execute(query,(kind,)):
@@ -108,7 +109,7 @@ def rebuild(conn, as_of, max_age_hours):
                 if not issues:
                     keys.add(key)
                     cols = FIELDS[kind]
-                    conn.execute(f"INSERT INTO {TABLES[kind]}({','.join(cols)}) VALUES({','.join('?' for _ in cols)})",tuple(clean[c] for c in cols))
+                    conn.execute(f"INSERT INTO {table}({','.join(cols)}) VALUES({','.join('?' for _ in cols)})",tuple(clean[c] for c in cols))
                     if kind in late:
                         ts = clean["timestamp"]
                         prev = watermarks.get(kind)
@@ -123,7 +124,7 @@ def rebuild(conn, as_of, max_age_hours):
             if issues:
                 conn.execute("INSERT INTO quarantine VALUES(?,?,?,?)",(raw_id,kind,json.dumps(issues,ensure_ascii=False),payload))
     latest = {k:conn.execute(f"SELECT MAX({col}) FROM {TABLES[k]}").fetchone()[0] for k,col in (("kpi","timestamp"),("weather","timestamp"))}
-    reference = timestamp(as_of) if as_of else max((v for v in latest.values() if v),default=None)
+    reference = timestamp(as_of, allow_date=True) if as_of else max((v for v in latest.values() if v),default=None)
     for k,t in latest.items():
         age = (datetime.fromisoformat(reference)-datetime.fromisoformat(t)).total_seconds()/3600 if reference and t else None
         status = "missing" if age is None else ("future" if age<0 else ("stale" if age>max_age_hours else "fresh"))
@@ -154,12 +155,27 @@ def rebuild(conn, as_of, max_age_hours):
             "freshness":[dict(zip(("source","as_of","latest","age_hours","status"),r)) for r in conn.execute("SELECT * FROM quality_monitor")],
             "marts":{t:conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in MARTS}}
 
+class ExactUserSum:
+    """SQLite INTEGER when representable, otherwise exact decimal text."""
+
+    def __init__(self):
+        self.total = 0
+
+    def step(self, users: int) -> None:
+        self.total += users
+
+    def finalize(self) -> int | str:
+        return self.total if self.total <= SQLITE_INT_MAX else str(self.total)
+
+
 def run(db, inputs, as_of=None, max_age_hours=24):
     if max_age_hours < 0:
         raise ValueError("freshness threshold must be nonnegative")
     db.parent.mkdir(parents=True,exist_ok=True)
     conn = sqlite3.connect(db)
     try:
+        # SQLite accepts TEXT from finalize. The bundled typeshed stub only allows int.
+        conn.create_aggregate("exact_user_sum", 1, ExactUserSum)  # pyright: ignore[reportArgumentType]
         execute_sql(conn,BASE/"sql/schema.sql")
         conn.commit()
         with conn:

@@ -1,14 +1,18 @@
 import csv
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
-from profile_data import profile_csv, reconcile_database
+from profile_data import profile_csv, reconcile_database, write_report
 from src.pipeline import export, run
-from src.quality import FIELDS
+from src.quality import FIELDS, timestamp
 
 
 class PipelineTest(unittest.TestCase):
@@ -159,6 +163,145 @@ class PipelineTest(unittest.TestCase):
                 ["type_or_range", "timestamp"],
                 json.loads(issues)
             )
+
+    def profile_cli(self, csv_path, *options):
+        script = Path(__file__).resolve().parents[1] / "profile_data.py"
+        return subprocess.run([sys.executable, str(script), str(csv_path), *map(str, options)],
+                              cwd=self.root, capture_output=True, text=True, check=False)
+
+    def cli_report(self, csv_path, expected_code, *options):
+        out = self.root / "profile.json"
+        out.write_text("previous report", encoding="utf-8")
+        result = self.profile_cli(csv_path, "--out", out, *options)
+        self.assertEqual(result.returncode, expected_code, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report, json.loads(out.read_text(encoding="utf-8")))
+        return report
+
+    def test_report_cannot_overwrite_inputs_or_aliases(self):
+        run(self.db, self.inputs)
+        for source, argument in ((self.db, "--db"), (self.kpi, "CSV")):
+            before = source.read_bytes()
+            symbolic = source.with_suffix(".sym")
+            symbolic.symlink_to(source)
+            hard = source.with_suffix(".hard")
+            os.link(source, hard)
+            for alias in (source, source.name, symbolic, hard):
+                with self.subTest(source=source, alias=alias):
+                    result = self.profile_cli(self.kpi, "--db", self.db, "--out", alias)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("--out", result.stderr)
+                    self.assertIn(argument, result.stderr)
+                    self.assertEqual(source.read_bytes(), before)
+                    with closing(sqlite3.connect(self.db)) as db:
+                        self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
+    def test_failed_report_replace_preserves_previous_report(self):
+        path = self.root / "report.json"
+        path.write_text("previous", encoding="utf-8")
+        before = set(self.root.iterdir())
+        with patch.object(Path, "replace", side_effect=OSError("cannot replace")), self.assertRaises(OSError):
+            write_report(path, "new")
+        self.assertEqual(path.read_text(encoding="utf-8"), "previous")
+        self.assertEqual(set(self.root.iterdir()), before)
+
+    def test_date_only_does_not_fill_midnight(self):
+        self.write_csv(self.kpi, [(time, "1", 1, 2, 3, 4, "Clear", 0)
+                                  for time in ("2025-01-01", "2025-01-01 1:00:00")])
+        weather = json.loads(self.weather.read_text(encoding="utf-8"))
+        weather["hourly"]["time"][0] = "2025-01-01"
+        self.weather.write_text(json.dumps(weather), encoding="utf-8")
+        run(self.db, self.inputs, as_of="2025-01-01")
+        report = self.cli_report(self.kpi, 0, "--db", self.db, "--start", "2025-01-01",
+                                 "--end", "2025-01-01T02:00", "--towers", "1")
+        self.assertEqual(report["kpi_coverage"]["gap_intervals"], [{
+            "tower_id": "1", "start": "2025-01-01T00:00:00+03:00",
+            "end_exclusive": "2025-01-01T01:00:00+03:00", "missing_hours": 1,
+        }])
+        self.assertEqual(report["invalid_timestamps"], 1)
+        with closing(sqlite3.connect(self.db)) as db:
+            for source in ("kpi", "weather"):
+                issues = db.execute("SELECT issues FROM quarantine WHERE source = ?", (source,)).fetchall()
+                self.assertIn([["type_or_range", "timestamp"]], [json.loads(row[0]) for row in issues])
+            self.assertEqual(db.execute("SELECT min(day) FROM silver_calendar").fetchone(), ("2025-01-01",))
+
+    def test_explicit_hour_after_timezone_conversion(self):
+        for value in ("2025-01-01T00:00", "2024-12-31T21:00Z", "2025-01-01T02:30:00+05:30"):
+            self.assertEqual(timestamp(value), "2025-01-01T00:00:00+03:00")
+        for value in ("2025-01-01", "2025-01-01T00", "2025-01-01T00:00:00.0000001",
+                      "2025-01-01T02:00:00+05:30"):
+            with self.assertRaises(ValueError):
+                timestamp(value)
+
+    def test_integer_limits_and_mixed_batch(self):
+        values = ("0", "1.0", "9007199254740993", "9223372036854775807",
+                  "9223372036854775808", "1e100", "-1", "1.00000000000000000001")
+        rows = [("2025-01-01T00:00", str(i), value, 0.25, 0.5, 0.75, "Clear", "1.0")
+                for i, value in enumerate(values)]
+        rows.append(("2025-01-01T00:00", "bad_flag", "1", 1, 1, 1, "Clear", "1.00000000000000001"))
+        self.write_csv(self.kpi, rows)
+        run(self.db, self.inputs)
+        report = self.cli_report(self.kpi, 0, "--db", self.db)
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["csv"]["valid_rows"], 4)
+        self.assertEqual(report["ranges"]["users_connected"]["invalid_or_missing"], 4)
+        self.assertEqual(report["ranges"]["congestion"]["invalid_or_missing"], 1)
+        with closing(sqlite3.connect(self.db)) as db:
+            received = db.execute("SELECT users_connected FROM silver_kpi ORDER BY tower_id").fetchall()
+            self.assertEqual(received, [(0,), (1,), (9007199254740993,), (9223372036854775807,)])
+            total = db.execute("SELECT total_users FROM gold_network_hourly").fetchone()[0]
+            self.assertEqual(total, str(sum(value for (value,) in received)))
+            for issues, payload in db.execute("SELECT issues, payload FROM quarantine WHERE source = 'kpi'"):
+                field = "congestion" if json.loads(payload)["tower_id"] == "bad_flag" else "users_connected"
+                self.assertEqual(json.loads(issues), [["type_or_range", field]])
+
+    def test_joint_check_matches_each_loaded_csv_by_bytes(self):
+        run(self.db, self.inputs)
+        other = self.root / "incoming" / self.kpi.name
+        other.parent.mkdir()
+        other.write_bytes(self.kpi.read_bytes().replace(b"100,", b"101,", 1))
+        unknown = self.cli_report(other, 1, "--db", self.db)
+        self.assertTrue(unknown["csv"]["passed"])
+        self.assertFalse(unknown["warehouse"]["file_loaded"])
+        self.assertTrue(unknown["warehouse"]["passed"])
+        self.assertFalse(unknown["passed"])
+        run(self.db, {"kpi": [other]})
+        for csv_path in (self.kpi, other):
+            report = self.cli_report(csv_path, 0, "--db", self.db)
+            self.assertTrue(report["csv"]["passed"])
+            self.assertTrue(report["warehouse"]["file_loaded"])
+            self.assertTrue(report["warehouse"]["passed"])
+            self.assertTrue(report["passed"])
+
+    def test_unusable_csv_with_healthy_database(self):
+        run(self.db, self.inputs)
+        bad = self.root / "bad.csv"
+        header = ",".join(FIELDS["kpi"])
+        for content, missing_count in (("", 8), (header + "\n", 0), ("timestamp,tower_id\nfoo,1\n", 6),
+                                       (header + ",latency\n", 0)):
+            with self.subTest(content=content):
+                bad.write_text(content, encoding="utf-8")
+                report = self.cli_report(bad, 1, "--db", self.db)
+                self.assertEqual(len(report["missing_required_columns"]), missing_count)
+                self.assertEqual(report["csv"]["valid_rows"], 0)
+                self.assertFalse(report["csv"]["passed"])
+                self.assertFalse(report["warehouse"]["file_loaded"])
+                self.assertTrue(report["warehouse"]["passed"])
+                self.assertFalse(report["passed"])
+                diagnostic = self.cli_report(bad, 0)
+                self.assertEqual(diagnostic["csv"], report["csv"])
+
+    def test_joint_check_rejects_modified_gold_for_known_csv(self):
+        run(self.db, self.inputs)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("UPDATE gold_enriched_hourly SET latency = latency + 1 WHERE weather = 'Clear'")
+        report = self.cli_report(self.kpi, 1, "--db", self.db)
+        self.assertTrue(report["csv"]["passed"])
+        self.assertTrue(report["warehouse"]["file_loaded"])
+        self.assertEqual(report["warehouse"]["join"]["original_rows_missing_or_changed"], 1)
+        self.assertFalse(report["warehouse"]["passed"])
+        self.assertFalse(report["passed"])
+
 
 if __name__=="__main__":
     unittest.main()

@@ -1,5 +1,7 @@
 import math
+import re
 from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 
 MOSCOW = timezone(timedelta(hours=3))
 FIELDS = {
@@ -7,32 +9,51 @@ FIELDS = {
     "weather": ("timestamp", "temperature_2m", "precipitation", "wind_speed_10m", "relative_humidity_2m"),
     "calendar": ("day", "day_type", "is_workday"),
 }
+SQLITE_INT_MAX = 2**63 - 1
 KPI_NUMBER_RULES = {
-    "users_connected": {"integer": True},
+    "users_connected": {"integer": True, "max_value": SQLITE_INT_MAX},
     "download_speed": {},
     "upload_speed": {},
     "latency": {},
     "congestion": {"integer": True, "max_value": 1},
 }
 
-def timestamp(value):
+def timestamp(value, *, allow_date=False):
     s = str(value).strip()
-    try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-    except ValueError:
-        dt = datetime.strptime(s, "%Y-%m-%d %H:%M:%S")
+    if allow_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        s += "T00:00"
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})[T ](\d{1,2})(:\d{2}.*)", s)
+    if not match:
+        raise ValueError("expected an explicit hour and minute")
+    day, hour, rest = match.groups()
+    # fromisoformat truncates fractional seconds beyond microsecond precision.
+    if re.search(r"[.,]\d{6}\d*[1-9]", rest):
+        raise ValueError("sub-microsecond precision is unsupported")
+    dt = datetime.fromisoformat(f"{day}T{hour.zfill(2)}{rest}")
     dt = dt.replace(tzinfo=MOSCOW) if dt.tzinfo is None else dt.astimezone(MOSCOW)
     if dt.minute or dt.second or dt.microsecond:
         raise ValueError("expected hourly timestamp")
     return dt.isoformat()
 
-def num(value, integer=False, max_value=None, min_value=0):
+
+def num(value, integer=False, max_value=None, min_value: int | None = 0):
     if isinstance(value, bool):
-        raise ValueError("boolean is not a measurement")
-    n = float(value)
-    if not math.isfinite(n) or (min_value is not None and n < min_value) or (integer and not n.is_integer()) or (max_value is not None and n > max_value):
+        raise TypeError("boolean is not a measurement")
+    if integer:
+        try:
+            n = Decimal(str(value))
+        except InvalidOperation as error:
+            raise ValueError("expected an integer") from error
+        if not n.is_finite() or n != n.to_integral_value():
+            raise ValueError("expected a finite integer")
+    else:
+        n = float(value)
+        if not math.isfinite(n):
+            raise ValueError("expected a finite measurement")
+    if (min_value is not None and n < min_value) or (max_value is not None and n > max_value):
         raise ValueError("out of range")
-    return int(n) if integer else n
+    return int(n) if integer else float(n)
+
 
 def validate(kind, row):
     missing = [k for k in FIELDS[kind] if k not in row]
@@ -43,7 +64,7 @@ def validate(kind, row):
     blank = [k for k in FIELDS[kind] if row[k] is None or str(row[k]).strip().lower() in ("", "nan", "null", "none")]
     if blank:
         return None, [("completeness", ",".join(blank))]
-    out = {k: str(row[k]).strip() for k in FIELDS[kind]}
+    out: dict[str, str | int | float] = {k: str(row[k]).strip() for k in FIELDS[kind]}
     issues = []
     converters = {
         "kpi": {"timestamp": timestamp},
@@ -79,7 +100,8 @@ def hourly_coverage(keys, observed_keys, start=None, end=None, towers=None):
     observed_times = [time for _, time in observed_keys]
     stations = sorted(set(towers) if towers is not None else {tower for tower, _ in observed_keys})
     if start is not None:
-        start, end = datetime.fromisoformat(timestamp(start)), datetime.fromisoformat(timestamp(end))
+        start = datetime.fromisoformat(timestamp(start, allow_date=True))
+        end = datetime.fromisoformat(timestamp(end, allow_date=True))
         if start >= end:
             raise ValueError("--end must be after --start")
         window = "declared"
@@ -92,12 +114,12 @@ def hourly_coverage(keys, observed_keys, start=None, end=None, towers=None):
 
     intervals = []
     by_tower = {}
-    expected_each = (end - start) // one_hour if start is not None else 0
+    expected_each = (end - start) // one_hour if start is not None and end is not None else 0
     for tower in stations:
         hour = start
         gap_start = None
         measured = 0
-        while hour is not None and hour <= end:
+        while hour is not None and end is not None and hour <= end:
             has_kpi = hour < end and (tower, hour.isoformat()) in keys
             if has_kpi or hour == end:
                 if gap_start is not None:

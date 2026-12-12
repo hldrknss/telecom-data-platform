@@ -2,11 +2,14 @@
 
 import argparse
 import csv
+import hashlib
+import io
 import json
 import sqlite3
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from src.quality import (
     FIELDS,
@@ -21,19 +24,19 @@ BLANK = {"", "nan", "none", "null"}
 
 
 def profile_csv(path, start=None, end=None, towers=None):
-    with path.open(encoding="utf-8-sig", newline="") as file:
+    raw = path.read_bytes()
+    with io.StringIO(raw.decode("utf-8-sig"), newline="") as file:
         reader = csv.DictReader(file, strict=True)
         columns = reader.fieldnames or []
-        if not columns or len(set(columns)) != len(columns):
-            raise ValueError("Missing or repeated KPI CSV headers")
         rows = list(reader)
-
+    missing_columns = sorted(set(FIELDS["kpi"]) - set(columns))
+    repeated_columns = sorted(field for field, count in Counter(columns).items() if count > 1)
     keys = Counter()
     valid_rows_by_key = {}
     times = []
     issues = Counter()
     ranges = {field: [] for field in KPI_NUMBER_RULES}
-    repeat_count = conflict_count = 0
+    valid_rows = repeat_count = conflict_count = 0
     exact_rows = set()
     for row in rows:
         identity = tuple(row.get(field) for field in columns)
@@ -42,7 +45,7 @@ def profile_csv(path, start=None, end=None, towers=None):
             exact_rows.add(identity)
         try:
             observed = timestamp(row.get("timestamp"))
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             pass
         else:
             times.append(observed)
@@ -56,7 +59,8 @@ def profile_csv(path, start=None, end=None, towers=None):
                 pass
         valid, row_issues = validate("kpi", row)
         issues.update(code for code, _ in row_issues)
-        if valid is not None:
+        if valid is not None and not repeated_columns:
+            valid_rows += 1
             key = valid["tower_id"], valid["timestamp"]
             if key in valid_rows_by_key and valid_rows_by_key[key] != valid:
                 conflict_count += 1
@@ -65,7 +69,13 @@ def profile_csv(path, start=None, end=None, towers=None):
     return {
         "rows": len(rows),
         "columns": columns,
-        "missing_required_columns": sorted(set(FIELDS["kpi"]) - set(columns)),
+        "missing_required_columns": missing_columns,
+        "csv": {
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "valid_rows": valid_rows,
+            "repeated_columns": repeated_columns,
+            "passed": not missing_columns and not repeated_columns and valid_rows > 0,
+        },
         "missing": {field: sum(str(row.get(field)).strip().lower() in BLANK for row in rows)
                     for field in columns},
         "duplicate_excess": sum(count - 1 for count in keys.values()),
@@ -86,7 +96,7 @@ def profile_csv(path, start=None, end=None, towers=None):
     }
 
 
-def reconcile_database(path):
+def reconcile_database(path, kpi_sha256=None):
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.execute("BEGIN")
         sources = {}
@@ -134,7 +144,7 @@ def reconcile_database(path):
         """).fetchone()[0]
         kpi_preserved = silver == gold == distinct_keys and changed == 0
         match_counts_agree = (weather_count, calendar_count) == (weather_available, calendar_available)
-        return {
+        report = {
             "sources": sources,
             "join": {
                 "silver_kpi_rows": silver, "gold_kpi_rows": gold, "gold_distinct_keys": distinct_keys,
@@ -147,6 +157,37 @@ def reconcile_database(path):
             "passed": (kpi_preserved and match_counts_agree and enrichment_mismatches == 0
                        and all(source["balanced"] for source in sources.values())),
         }
+        if kpi_sha256 is not None:
+            report["file_loaded"] = db.execute(
+                "SELECT 1 FROM batches WHERE source = 'kpi' AND sha256 = ?", (kpi_sha256,)
+            ).fetchone() is not None
+        return report
+
+
+def report_destination(out, csv_path, db_path):
+    destination = out.resolve()
+    inputs = [("file (CSV)", csv_path)]
+    if db_path is not None:
+        inputs.append(("--db", db_path))
+        # SQLite may create these beside the database while a connection is open.
+        inputs.extend(("--db (" + suffix + ")", Path(str(db_path.resolve()) + suffix))
+                      for suffix in ("-wal", "-shm", "-journal"))
+    for name, path in inputs:
+        if destination == path.resolve() or (destination.exists() and path.exists() and destination.samefile(path)):
+            raise ValueError(f"--out conflicts with {name}: {out}")
+    return destination
+
+
+def write_report(destination, result):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=destination.parent, mode="w", encoding="utf-8", delete=False) as temporary:
+        temporary_path = Path(temporary.name)
+        try:
+            temporary.write(result + "\n")
+            temporary.close()
+            temporary_path.replace(destination)
+        finally:
+            temporary_path.unlink(missing_ok=True)
 
 
 def main():
@@ -159,17 +200,19 @@ def main():
     parser.add_argument("--db", type=Path, help="optionally check the warehouse with read-only SQLite access")
     args = parser.parse_args()
     try:
+        destination = report_destination(args.out, args.file, args.db) if args.out else None
         report = profile_csv(args.file, args.start, args.end, args.towers)
         if args.db is not None:
-            report["warehouse"] = reconcile_database(args.db)
-    except (OSError, sqlite3.Error, ValueError) as error:
+            warehouse = reconcile_database(args.db, report["csv"]["sha256"])
+            report["warehouse"] = warehouse
+            report["passed"] = report["csv"]["passed"] and warehouse["file_loaded"] and warehouse["passed"]
+        result = json.dumps(report, ensure_ascii=False, indent=2)
+        if destination is not None:
+            write_report(destination, result)
+    except (OSError, sqlite3.Error, csv.Error, ValueError) as error:
         parser.exit(1, f"{error}\n")
-    result = json.dumps(report, ensure_ascii=False, indent=2)
     print(result)
-    if args.out:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(result + "\n", encoding="utf-8")
-    return int(args.db is not None and not report["warehouse"]["passed"])
+    return 0 if report.get("passed", True) else 1
 
 
 if __name__ == "__main__":
