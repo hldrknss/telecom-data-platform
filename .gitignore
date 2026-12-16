@@ -4,3 +4,12 @@ __pycache__/
 output/
 data/
 *.sqlite
+venv/
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.db
+.env
+.env.*
+!.env.example

@@ -4,3 +4,7 @@ sql/analytics.sql text eol=lf
 requirements-analytics.txt text eol=lf
 tests/test_analytics.py text eol=lf
 reports/correlations.csv text eol=lf
+.gitattributes text eol=lf
+README.md text eol=lf
+docs/data_quality.md text eol=lf
+sql/examples.sql text eol=lf

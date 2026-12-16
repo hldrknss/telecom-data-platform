@@ -2,6 +2,7 @@
 ставить: python -m pip install -r requirements-analytics.txt
 запуск:  python make_analytics.py --db output/v4/telecom.sqlite --out reports
 """
+
 import argparse
 import csv
 import math
@@ -12,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import matplotlib
+
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from scipy import stats
@@ -32,24 +34,29 @@ def rows(db, sql):
 
 
 def load_network(db):
-    r = rows(db, f"""
+    r = rows(
+        db,
+        f"""
         select substr(timestamp,1,10) day, substr(timestamp,12,2) hour, day_type,
                total_users, avg_download, avg_upload, avg_latency, congestion_share,
                temperature_2m, precipitation, wind_speed_10m, relative_humidity_2m
         from gold_network_hourly
-        where substr(timestamp,1,10) < '{DAY_CUTOFF}'""")
+        where substr(timestamp,1,10) < '{DAY_CUTOFF}'""",
+    )
     for x in r:
         x["total_users"] = int(x["total_users"])
     return r
 
 
 def load_stations(db):
-    return rows(db, f"""
+    return rows(
+        db,
+        f"""
         select substr(timestamp,1,10) day, tower_id,
                users_connected users, latency, congestion
         from gold_enriched_hourly
-        where substr(timestamp,1,10) < '{DAY_CUTOFF}'""")
-
+        where substr(timestamp,1,10) < '{DAY_CUTOFF}'""",
+    )
 
 
 def pearson(x, y):
@@ -115,34 +122,24 @@ def corr_table(net):
     out = []
 
     def add(kind, a, b):
-        n, r, p, lo, hi = pearson(
-            [x[a] for x in net],
-            [x[b] for x in net]
-        )
+        n, r, p, lo, hi = pearson([x[a] for x in net], [x[b] for x in net])
 
-        out.append(dict(
-            kind=kind,
-            pair=f"{a} ~ {b}",
-            n=n,
-            r=r,
-            p=p,
-            ci_low=lo,
-            ci_high=hi
-        ))
+        out.append(
+            dict(kind=kind, pair=f"{a} ~ {b}", n=n, r=r, p=p, ci_low=lo, ci_high=hi)
+        )
 
     for w in WEATHER:
         for k in KPI:
             add("weather", k, w)
 
     for i, a in enumerate(KPI):
-        for b in KPI[i + 1:]:
+        for b in KPI[i + 1 :]:
             add("kpi", a, b)
 
     for row, sig in zip(out, significant([x["p"] for x in out])):
         row["significant"] = sig
 
     return out
-
 
 
 def fig_correlations(table, out):
@@ -154,7 +151,7 @@ def fig_correlations(table, out):
     ):
         rr = sorted(
             [x for x in table if x["kind"] == kind],
-            key=lambda x: -abs(x["r"]) if math.isfinite(x["r"]) else math.inf
+            key=lambda x: -abs(x["r"]) if math.isfinite(x["r"]) else math.inf,
         )
 
         ax.axvline(0, color=GRAY, lw=0.8)
@@ -165,24 +162,17 @@ def fig_correlations(table, out):
 
             color = RED if x["significant"] else BLUE
 
-            err = [
-                [max(0, x["r"] - x["ci_low"])],
-                [max(0, x["ci_high"] - x["r"])]
-            ]
+            err = [[max(0, x["r"] - x["ci_low"])], [max(0, x["ci_high"] - x["r"])]]
 
-            ax.errorbar(
-                [x["r"]], [i], xerr=err,
-                fmt="o", ms=4, capsize=3, color=color
-            )
+            ax.errorbar([x["r"]], [i], xerr=err, fmt="o", ms=4, capsize=3, color=color)
 
         ax.set_yticks(
             range(len(rr)),
             [
-                x["pair"] if math.isfinite(x["r"])
-                else x["pair"] + " (нет оценки)"
+                x["pair"] if math.isfinite(x["r"]) else x["pair"] + " (нет оценки)"
                 for x in rr
             ],
-            fontsize=8
+            fontsize=8,
         )
 
         ax.invert_yaxis()
@@ -191,9 +181,7 @@ def fig_correlations(table, out):
         count = sum(x["significant"] for x in rr)
         ax.set_title(f"{title} ({count} из {len(rr)})", fontsize=10)
 
-    fig.suptitle(
-        "Красным — связи, прошедшие поправку Бенджамина–Хохберга"
-    )
+    fig.suptitle("Красным — связи, прошедшие поправку Бенджамина–Хохберга")
 
     fig.tight_layout(rect=(0, 0, 1, 0.94))
     fig.savefig(out / "fig_correlations.png", dpi=150)
@@ -206,13 +194,24 @@ def fig_congestion_rule(st, out):
     cong = np.array([x["congestion"] for x in st], int)
     mism = int((((u > 800) & (lat > 150)) != (cong == 1)).sum())
     fig, ax = plt.subplots(figsize=(7, 5))
-    ax.scatter(u[cong == 0], lat[cong == 0], s=6, alpha=0.25, color=GRAY, label="congestion = 0")
-    ax.scatter(u[cong == 1], lat[cong == 1], s=10, alpha=0.8, color=RED, label="congestion = 1")
+    ax.scatter(
+        u[cong == 0],
+        lat[cong == 0],
+        s=6,
+        alpha=0.25,
+        color=GRAY,
+        label="congestion = 0",
+    )
+    ax.scatter(
+        u[cong == 1], lat[cong == 1], s=10, alpha=0.8, color=RED, label="congestion = 1"
+    )
     ax.axvline(800, ls="--", lw=1, color=GRAY)
     ax.axhline(150, ls="--", lw=1, color=GRAY)
     ax.set_xlabel("Число подключений к станции")
-    ax.set_ylabel("Задержка, мс")
-    ax.set_title(f"congestion = (users > 800) и (latency > 150)\nрасхождений с фактом: {mism} из {len(u)}")
+    ax.set_ylabel("Задержка (ед. исходного CSV)")
+    ax.set_title(
+        f"congestion = (users > 800) и (latency > 150)\nрасхождений с фактом: {mism} из {len(u)}"
+    )
     ax.legend(fontsize=8, loc="lower right")
     fig.tight_layout()
     fig.savefig(out / "fig_congestion_rule.png", dpi=150)
@@ -224,9 +223,13 @@ def fig_comparisons(net, st, out):
         for i, (m, h, n) in enumerate(triples):
             if math.isfinite(m):
                 ax.errorbar(
-                    m, i,
+                    m,
+                    i,
                     xerr=h if math.isfinite(h) else None,
-                    fmt="o", ms=5, capsize=4, color=BLUE
+                    fmt="o",
+                    ms=5,
+                    capsize=4,
+                    color=BLUE,
                 )
         ax.axvline(overall, ls="--", lw=1, color=GRAY)
         ax.set_yticks(range(len(labels)), labels, fontsize=8)
@@ -235,30 +238,48 @@ def fig_comparisons(net, st, out):
 
     fig, axes = plt.subplots(1, 3, figsize=(11, 4.2))
     towers = sorted({x["tower_id"] for x in st}, key=int)
-    panel(axes[0], [f"станция {t}" for t in towers],
-          [ci_by_day([(x["day"], x["users"]) for x in st if x["tower_id"] == t]) for t in towers],
-          np.mean([x["users"] for x in st]), "подключений на станцию за час", "станции")
-    types = ["workday", "weekend", "holiday"]
-    panel(axes[1], ["Рабочие", "Выходные", "Праздники"],
-          [ci_by_day([(x["day"], x["total_users"]) for x in net if x["day_type"] == t]) for t in types],
-          np.mean([x["total_users"] for x in net]), "подключений по сети за час", "тип дня")
-    hours = [f"{h:02d}" for h in range(24)]
-    panel(axes[2], hours,
-          [ci_by_day([(x["day"], x["total_users"]) for x in net if x["hour"] == h]) for h in hours],
-          np.mean([x["total_users"] for x in net]), "подключений по сети за час", "час суток")
-    limits = [axes[1].get_xlim(), axes[2].get_xlim()]
-    common = (
-        min(a[0] for a in limits),
-        max(a[1] for a in limits)
+    panel(
+        axes[0],
+        [f"станция {t}" for t in towers],
+        [
+            ci_by_day([(x["day"], x["users"]) for x in st if x["tower_id"] == t])
+            for t in towers
+        ],
+        np.mean([x["users"] for x in st]),
+        "подключений на станцию за час",
+        "станции",
     )
+    types = ["workday", "weekend", "holiday"]
+    panel(
+        axes[1],
+        ["Рабочие", "Выходные", "Праздники"],
+        [
+            ci_by_day([(x["day"], x["total_users"]) for x in net if x["day_type"] == t])
+            for t in types
+        ],
+        np.mean([x["total_users"] for x in net]),
+        "подключений по сети за час",
+        "тип дня",
+    )
+    hours = [f"{h:02d}" for h in range(24)]
+    panel(
+        axes[2],
+        hours,
+        [
+            ci_by_day([(x["day"], x["total_users"]) for x in net if x["hour"] == h])
+            for h in hours
+        ],
+        np.mean([x["total_users"] for x in net]),
+        "подключений по сети за час",
+        "час суток",
+    )
+    limits = [axes[1].get_xlim(), axes[2].get_xlim()]
+    common = (min(a[0] for a in limits), max(a[1] for a in limits))
 
     for ax in axes[1:]:
         ax.set_xlim(common)
 
-    fig.suptitle(
-        "Средняя нагрузка и 95% ДИ; пунктир — общее среднее",
-        fontsize=10
-    )
+    fig.suptitle("Средняя нагрузка и 95% ДИ; пунктир — общее среднее", fontsize=10)
     fig.tight_layout(rect=(0, 0, 1, 0.94))
     fig.savefig(out / "fig_comparisons.png", dpi=150)
     plt.close(fig)
@@ -278,9 +299,11 @@ def fig_daily(net, out):
     ax.plot(xs, means, marker="o", ms=3, color=BLUE)
     ax.axhline(np.mean(means), ls="--", lw=1, color=GRAY)
     ax.set_ylabel("Среднее число подключений по сети за час")
-    ax.set_title(f"Динамика среднечасовой нагрузки по дням\n"
-                 f"серый фон — выходные, розовый — праздники; пунктир — среднее ({np.mean(means):.0f})",
-                 fontsize=10)
+    ax.set_title(
+        f"Динамика среднечасовой нагрузки по дням\n"
+        f"серый фон — выходные, розовый — праздники; пунктир — среднее ({np.mean(means):.0f})",
+        fontsize=10,
+    )
     fig.autofmt_xdate()
     fig.tight_layout()
     fig.savefig(out / "fig_daily.png", dpi=150)
@@ -304,19 +327,32 @@ def main():
         w = csv.DictWriter(f, fieldnames=list(table[0]), lineterminator="\n")
         w.writeheader()
         for r in table:
-            w.writerow({
-                k: ("" if not math.isfinite(v) else
-                    format(v, ".8g") if k == "p" else round(v, 4))
-                if isinstance(v, float) else v
-                for k, v in r.items()
-            })
+            w.writerow(
+                {
+                    k: (
+                        (
+                            ""
+                            if not math.isfinite(v)
+                            else format(v, ".8g") if k == "p" else round(v, 4)
+                        )
+                        if isinstance(v, float)
+                        else v
+                    )
+                    for k, v in r.items()
+                }
+            )
 
     fig_correlations(table, a.out)
     fig_congestion_rule(st, a.out)
     fig_comparisons(net, st, a.out)
     fig_daily(net, a.out)
     print(f"дней: {len({x['day'] for x in net})}, станко-часов: {len(st)}")
-    print("значимых после поправки:", sum(x["significant"] for x in table), "из", len(table))
+    print(
+        "значимых после поправки:",
+        sum(x["significant"] for x in table),
+        "из",
+        len(table),
+    )
 
 
 if __name__ == "__main__":

@@ -86,7 +86,7 @@ from gold_enriched_hourly
 where substr(timestamp,1,10) < '2025-01-31'
 group by users_bin order by users_bin;
 
--- то же по задержке: ступенька на 150 мс
+-- группировка задержки: порог 150 в единицах исходного CSV
 select CAST(latency / 50 AS INTEGER) * 50 latency_bin, count(*) hours,
        sum(congestion) congested, avg(congestion) share
 from gold_enriched_hourly
