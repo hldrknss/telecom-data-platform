@@ -1,0 +1,6 @@
+docs/analytics.md text eol=lf
+make_analytics.py text eol=lf
+sql/analytics.sql text eol=lf
+requirements-analytics.txt text eol=lf
+tests/test_analytics.py text eol=lf
+reports/correlations.csv text eol=lf
